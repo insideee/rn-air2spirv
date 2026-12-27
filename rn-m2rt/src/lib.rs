@@ -9,8 +9,8 @@ use std::fmt::Display;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr::{null_mut, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ash::vk::{self, Handle};
@@ -530,9 +530,35 @@ pub unsafe extern "C" fn rn_rt_queue_free(q: *mut rt::CommandQueue) {
     take(q)
 }
 
+fn cb_timed_mode() -> u8 {
+    // 0 = Sampled16 (CB #0 + 1-in-16 timed for 16-way submit batching & rt_compute_test; 93.75% untimed),
+    // 1 = AlwaysTimed (RN_M2V_TIMED=1 or RN_M2V_UNTIMED=0),
+    // 2 = AlwaysUntimed (RN_M2V_UNTIMED=1).
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var_os("RN_M2V_TIMED").is_some_and(|v| v != "0" && !v.is_empty()) {
+            return 1;
+        }
+        match std::env::var("RN_M2V_UNTIMED").ok().as_deref() {
+            Some("0") => 1,
+            Some(v) if !v.is_empty() => 2,
+            _ => 0,
+        }
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rn_rt_command_buffer_new(q: *mut rt::CommandQueue) -> *mut rt::CommandBuffer {
-    call(null_mut(), || (*q).command_buffer().map(give).map_err(|e| e.to_string()))
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let timed = match cb_timed_mode() {
+        1 => true,
+        2 => false,
+        _ => (SEQ.fetch_add(1, Ordering::Relaxed) & 15) == 0,
+    };
+    call(null_mut(), || {
+        let cb = if timed { (*q).command_buffer() } else { (*q).untimed_command_buffer() };
+        cb.map(give).map_err(|e| e.to_string())
+    })
 }
 
 #[no_mangle]
